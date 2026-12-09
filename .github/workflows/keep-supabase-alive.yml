@@ -2,8 +2,8 @@ name: Keep Supabase Alive
 
 on:
   schedule:
-    # Runs once daily at 00:17 UTC
-    - cron: '17 0 * * *'
+    # Runs every 6 hours at minute 23 (off-peak) to avoid midnight UTC congestion and maintain activity
+    - cron: '23 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Execute Read-Only Database Query
+      - name: Execute Write-Based Database Heartbeat
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
@@ -44,10 +44,10 @@ jobs:
           # Normalize Supabase URL (strip trailing slashes)
           CLEAN_URL="${SUPABASE_URL%/}"
 
-          # Target read-only query on dedicated health check table
-          TARGET_ENDPOINT="${CLEAN_URL}/rest/v1/_health_check?select=status&id=eq.1"
+          # Target RPC that updates updated_at on public._health_check (id=1) and returns the row
+          TARGET_ENDPOINT="${CLEAN_URL}/rest/v1/rpc/ping_health_check"
 
-          echo "Pinging Supabase database via PostgREST endpoint: ${CLEAN_URL}/rest/v1/_health_check"
+          echo "Pinging Supabase database via PostgREST RPC: ${TARGET_ENDPOINT}"
 
           MAX_ATTEMPTS=3
           ATTEMPT=1
@@ -67,9 +67,12 @@ jobs:
             HTTP_CODE=$(curl -sS -o "$BODY_FILE" -D "$HEADER_FILE" -w "%{http_code}" \
               --connect-timeout 10 \
               --max-time 30 \
+              -X POST \
               -H "apikey: $SUPABASE_ANON_KEY" \
               -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+              -H "Content-Type: application/json" \
               -H "Accept: application/json" \
+              -d '{}' \
               "$TARGET_ENDPOINT") || CURL_EXIT_CODE=$?
 
             BODY_CONTENT=$(cat "$BODY_FILE" 2>/dev/null || echo "")
@@ -99,12 +102,12 @@ jobs:
                 break
               fi
             elif [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
-              LAST_ERROR="Authentication or permission error (HTTP $HTTP_CODE). Check SUPABASE_ANON_KEY and RLS policies on public._health_check."
+              LAST_ERROR="Authentication or permission error (HTTP $HTTP_CODE). Check SUPABASE_ANON_KEY and EXECUTE permissions on public.ping_health_check()."
               echo "::error::$LAST_ERROR"
               LAST_HTTP_CODE="$HTTP_CODE"
               break
             elif [ "$HTTP_CODE" = "404" ]; then
-              LAST_ERROR="Endpoint not found (HTTP 404). Ensure table public._health_check exists and migration has been run."
+              LAST_ERROR="Endpoint not found (HTTP 404). Ensure migration 20261209000000_add_health_check_ping_rpc.sql has been applied."
               echo "::error::$LAST_ERROR"
               LAST_HTTP_CODE="404"
               break
@@ -132,28 +135,28 @@ jobs:
           if [ -n "$GITHUB_STEP_SUMMARY" ]; then
             if [ "$SUCCESS" -eq 1 ]; then
               cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-          ### ✅ Supabase Keep-Alive Database Query Succeeded
+          ### ✅ Supabase Keep-Alive Database Heartbeat Succeeded
 
           | Property | Value |
           | :--- | :--- |
           | **Status** | ✅ Succeeded |
           | **Timestamp** | \`$TIMESTAMP\` |
-          | **Endpoint** | \`${CLEAN_URL}/rest/v1/_health_check?select=status&id=eq.1\` |
+          | **Endpoint** | \`${CLEAN_URL}/rest/v1/rpc/ping_health_check\` |
           | **HTTP Status Code** | \`200 OK\` |
-          | **Query Type** | \`SELECT status FROM public._health_check WHERE id = 1\` |
+          | **Query Type** | \`RPC public.ping_health_check() (UPDATE updated_at + SELECT)\` |
           | **Attempt** | $ATTEMPT of $MAX_ATTEMPTS |
 
-          > **Important Note:** This workflow executes a verifiable read-only database query via PostgREST to register activity with your Supabase database instance. Automated pings do not guarantee prevention of Free-tier project pausing (e.g., if GitHub Actions schedules are delayed, dropped, or disabled due to repository inactivity). Upgrading to a paid plan is the official documented method to prevent inactivity pausing.
+          > **Important Note:** This workflow updates \`updated_at\` on \`public._health_check\` every 6 hours to register real database write activity. Remember that GitHub Actions automatically disables \`schedule\` triggers after 60 days without commits to the default branch, and upgrading to Supabase Pro is the only guaranteed way to prevent inactivity pausing.
           EOF
             else
               cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-          ### ❌ Supabase Keep-Alive Database Query Failed
+          ### ❌ Supabase Keep-Alive Database Heartbeat Failed
 
           | Property | Value |
           | :--- | :--- |
           | **Status** | ❌ Failed |
           | **Timestamp** | \`$TIMESTAMP\` |
-          | **Endpoint** | \`${CLEAN_URL}/rest/v1/_health_check?select=status&id=eq.1\` |
+          | **Endpoint** | \`${CLEAN_URL}/rest/v1/rpc/ping_health_check\` |
           | **Last HTTP Code** | \`${LAST_HTTP_CODE:-N/A}\` |
           | **Error Details** | $LAST_ERROR |
           | **Attempts** | $ATTEMPT of $MAX_ATTEMPTS |
